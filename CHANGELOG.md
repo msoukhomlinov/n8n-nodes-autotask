@@ -4,6 +4,13 @@ All notable changes to the n8n-nodes-autotask project will be documented in this
 
 ## [Unreleased]
 
+## [2.30.2] - 2026-12-23
+
+### Fixed
+
+- **Autotask MCP Trigger published empty tool schemas on n8n 2.50.13+ (Zod v4 hosts) — issue #162.** The trigger converted tool schemas with `zod-to-json-schema`, which only understands Zod v3; n8n 2.50.13+ hosts Zod 4 (n8n's own MCP Server Trigger carries the same defect upstream — n8n-io/n8n#48277). Two v4 hazards are fixed in `nodes/Autotask/mcp-trigger/McpServer.ts`: schemas now convert through the Zod v4 instance's native `toJSONSchema({ target: 'draft-7', io: 'input', unrepresentable: 'any' })` when present (v3 schemas keep the library path, unchanged), and that check runs *before* the plain-JSON-Schema guard — Zod v4 objects expose `.type === 'object'`, which the guard previously returned raw, serialising to an empty `{}` inputSchema. MCP clients on affected n8n versions saw tools with no `properties`, sent every argument as a string, and validation then rejected numbers, booleans and arrays (`expected number, received string`). README troubleshooting now lists this failure mode and the workaround. Verified against zod@4.6.7 and the repo's zod 3.25.76 dev stack; unit tests cover both routing paths, the throw-fallback, and the JSON-Schema passthrough.
+- **Contact / configurationItemRelatedItem delete notes lost their field descriptions on Zod v4 hosts — issue #162.** `schema-generator.ts` read existing field descriptions from `_def.description`; Zod v4 moved descriptions to the public `.description` getter (its compatibility `_def` stub only carries `type`), so the contact `companyID` and CIRI `configurationItemID` delete requirements silently *replaced* the fields' original descriptions instead of appending. Both blocks now read through a shared `readFieldDescription()` helper that tries `.description` first and falls back to `_def.description` (v3), preserving behaviour on both host zod versions.
+
 ## [2.30.1] - 2026-11-17
 
 ### Fixed

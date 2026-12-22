@@ -133,8 +133,30 @@ function loadMcpSdk(): LoadedMcpSdk {
 
 const DEFAULT_INPUT_SCHEMA: Record<string, unknown> = { type: 'object', properties: {} };
 
-function convertSchemaToJsonSchema(schema: unknown, sdk: LoadedMcpSdk): Record<string, unknown> {
+export function convertSchemaToJsonSchema(
+    schema: unknown,
+    sdk: { zodToJsonSchema: (schema: unknown, opts?: unknown) => Record<string, unknown> },
+): Record<string, unknown> {
     if (!schema) return DEFAULT_INPUT_SCHEMA;
+    // Zod v4 (host n8n >= 2.50.13) schemas carry a native toJSONSchema() — use it FIRST:
+    //   1. The v3-only zod-to-json-schema library below silently mis-converts v4 schemas
+    //      (empty output — issue #162, same root cause as n8n-io/n8n#48277).
+    //   2. v4 ZodObjects expose `.type === 'object'`, so the plain-JSON-Schema guard below
+    //      would otherwise return the raw ZodObject (it serialises to an empty {}).
+    // Same v4 detection as @n8n/ai-utilities' zodSchemaToJsonSchema wrapper.
+    const v4Schema = schema as { toJSONSchema?: (params: Record<string, unknown>) => unknown };
+    if (typeof v4Schema.toJSONSchema === 'function') {
+        try {
+            const converted = v4Schema.toJSONSchema({ target: 'draft-7', io: 'input', unrepresentable: 'any' });
+            if (converted && typeof converted === 'object') {
+                // Strip $schema — MCP wants a clean object schema. Keep $defs (v4 emits $ref/#/$defs).
+                const { $schema: _s, ...rest } = converted as Record<string, unknown>;
+                return rest as Record<string, unknown>;
+            }
+        } catch {
+            // Fall through to the library path below.
+        }
+    }
     // Already a JSON Schema-like object.
     if (typeof schema === 'object' && schema !== null && (schema as { type?: unknown }).type === 'object') {
         return schema as Record<string, unknown>;

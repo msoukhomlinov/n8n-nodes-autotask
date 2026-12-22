@@ -21,6 +21,21 @@ function isValidSchemaKey(key: string): boolean {
 	return VALID_SCHEMA_KEY.test(key);
 }
 
+/**
+ * Read a field's description across zod versions. v3 stores it in `_def.description`;
+ * v4 exposes it via the public `.description` getter and its compatibility `_def` stub
+ * only carries `type` — reading only `_def.description` lost delete-note appends on
+ * zod v4 hosts (n8n >= 2.50.13, issue #162). Both versions expose the getter, so read
+ * it first and keep the v3 internal as fallback.
+ */
+export function readFieldDescription(field: unknown): string {
+	if (!field || typeof field !== 'object') return '';
+	const rec = field as { description?: unknown; _def?: { description?: unknown } };
+	if (typeof rec.description === 'string') return rec.description;
+	if (typeof rec._def?.description === 'string') return rec._def.description;
+	return '';
+}
+
 const READ_ONLY_SCHEMA_CACHE_MAX = 200;
 const readOnlySchemaCache = new Map<string, unknown>();
 
@@ -831,10 +846,7 @@ export function getRuntimeSchemaBuilders(rz: RuntimeZod) {
 			const contactDeleteRequirement =
 				'Required to delete a contact (numeric company ID or company name; auto-resolved).';
 			if (shape.companyID) {
-				const existing =
-					typeof shape.companyID._def?.description === 'string'
-						? shape.companyID._def.description
-						: '';
+				const existing = readFieldDescription(shape.companyID);
 				shape.companyID = shape.companyID.describe(
 					existing ? `${existing} ${contactDeleteRequirement}` : contactDeleteRequirement,
 				);
@@ -865,10 +877,7 @@ export function getRuntimeSchemaBuilders(rz: RuntimeZod) {
 			const ciriDeleteRequirement =
 				'Required to delete a configuration item related item — the Autotask API only exposes deletion via the parent-scoped path (DELETE /V1.0/ConfigurationItems/{configurationItemID}/RelatedItems/{id}).';
 			if (shape.configurationItemID) {
-				const existing =
-					typeof shape.configurationItemID._def?.description === 'string'
-						? shape.configurationItemID._def.description
-						: '';
+				const existing = readFieldDescription(shape.configurationItemID);
 				shape.configurationItemID = shape.configurationItemID.describe(
 					existing ? `${existing} ${ciriDeleteRequirement}` : ciriDeleteRequirement,
 				);

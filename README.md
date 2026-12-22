@@ -681,6 +681,7 @@ All dates and times in the Autotask API are in UTC. The node automatically conve
 - **Authentication Errors**: Verify your API credentials and ensure the API user has appropriate permissions
 - **Field Validation Errors**: Check field requirements in the Autotask API documentation
 - **HTTP 500 on a query**: Autotask returns a bare 500 for unknown field names in `IncludeFields` or filters, and for `MaxRecords` above 500. Check field names against the entity's field metadata and keep `MaxRecords` between 1 and 500.
+- **AI tools over MCP: empty tool schemas or "expected number, received string" (n8n 2.50.13–2.50.x)**: n8n's MCP Server Trigger publishes empty `inputSchema`s for Zod v4-based tools (n8n 2.50.13+ ships Zod 4; tracked upstream as [n8n-io/n8n#48277](https://github.com/n8n-io/n8n/issues/48277)). MCP clients then send every argument as a string and validation rejects numbers, booleans and arrays. Workaround: use this package's own **Autotask MCP Trigger** node (schema conversion fixed for Zod v4 hosts in 2.30.2), or stay on n8n 2.49.x until the upstream fix ships. See issue #162.
 - **Rate Limiting**: If you encounter rate limiting, reduce the frequency of API calls or implement retry logic
 
 ### Reporting Bugs
