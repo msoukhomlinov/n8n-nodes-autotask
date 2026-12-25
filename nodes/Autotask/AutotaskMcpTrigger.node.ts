@@ -22,10 +22,9 @@
  *   AutotaskAiTools node reads the override credentials from the same ALS
  *   inside its tool's func() and routes Autotask API calls through them.
  *
- *   Important: ALS does NOT cross process boundaries. Running n8n in queue
- *   mode (EXECUTIONS_MODE=queue) means the webhook process and the worker
- *   process are different — the ALS context will be empty in the worker.
- *   We warn at activation time when this combination is detected.
+ *   Important: ALS does NOT cross process boundaries. This trigger returns no
+ *   workflowData, so MCP requests and tool calls are handled in the webhook
+ *   process rather than being executed by a queue-mode worker.
  */
 
 import type {
@@ -368,27 +367,24 @@ export class AutotaskMcpTrigger implements INodeType {
             return { noWebhookResponse: true };
         }
 
-        // Queue-mode check. In queue mode ALS cannot cross process boundaries so
-        // injected credentials are silently unavailable in workers.
-        // - With authentication='autotaskCredentials': reject hard (503) — the caller's
-        //   credentials would pass the auth gate but tool calls would run under the
-        //   workflow-owner credential, breaking per-caller isolation.
-        // - With injection-only (no auth gate): warn only — tools fall back to
-        //   workflow-owner creds, which is a usability issue but not a security regression.
+        // Keep per-user auth fail-closed in queue mode. ALS is process-local and
+        // must not be relied on when n8n executes work in another process.
+        // - With authentication='autotaskCredentials': reject hard (503).
+        // - With injection-only (no auth gate): warn only — the caller must use
+        //   an explicit inbound credential for a stable identity.
         if (process.env.EXECUTIONS_MODE === 'queue') {
             if (authentication === 'autotaskCredentials') {
                 res.status(503).json({
                     error: 'Per-user Autotask credential authentication is not supported in queue mode. ' +
-                        'AsyncLocalStorage cannot cross process boundaries — injected credentials would ' +
-                        'be unavailable in workers, causing tool calls to run under the workflow-owner credential. ' +
-                        'Switch n8n to regular (non-queue) mode or disable per-user authentication on this trigger.',
+                        'Use Bearer Auth or Header Auth on this trigger, or disable per-user authentication. ' +
+                        'AsyncLocalStorage is process-local and cannot be relied on across n8n execution processes.',
                 });
                 return { noWebhookResponse: true };
             }
             if (effectiveInjectCredentials) {
                 console.warn(
                     '[AutotaskMcpTrigger] "Inject Autotask Credentials" is enabled but n8n is running in queue mode. ' +
-                    'AsyncLocalStorage cannot cross process boundaries — injection will not work in workers.',
+                    'AsyncLocalStorage is process-local — injected credentials are available only in the webhook process.',
                 );
             }
         }
