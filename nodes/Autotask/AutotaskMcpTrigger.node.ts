@@ -29,6 +29,7 @@
  */
 
 import type {
+    ICredentialDataDecryptedObject,
     INodeType,
     INodeTypeDescription,
     IWebhookFunctions,
@@ -68,6 +69,49 @@ async function evictOldestSseSession(): Promise<void> {
     try { await oldest.server?.close?.(); } catch { /* ignore */ }
 }
 
+export async function validateMcpAuthentication(
+    context: Pick<IWebhookFunctions, 'getCredentials'>,
+    authentication: string,
+    headers: Record<string, string>,
+): Promise<{ status: number; message: string } | undefined> {
+    if (authentication === 'none' || authentication === 'autotaskCredentials') return undefined;
+
+    const credentialName = authentication === 'bearerAuth'
+        ? 'httpBearerAuth'
+        : authentication === 'headerAuth'
+          ? 'httpHeaderAuth'
+          : undefined;
+    if (!credentialName) return { status: 500, message: 'Unsupported authentication method!' };
+
+    let credentials: ICredentialDataDecryptedObject | undefined;
+    try {
+        credentials = await context.getCredentials<ICredentialDataDecryptedObject>(credentialName);
+    } catch {
+        // Missing or unreadable credentials must fail closed.
+    }
+
+    if (authentication === 'bearerAuth') {
+        const token = credentials?.token;
+        if (typeof token !== 'string' || token.length === 0) {
+            return { status: 500, message: 'No authentication data defined on node!' };
+        }
+        if (headers.authorization !== `Bearer ${token}`) {
+            return { status: 403, message: 'Authentication data is wrong!' };
+        }
+        return undefined;
+    }
+
+    const name = credentials?.name;
+    const value = credentials?.value;
+    if (typeof name !== 'string' || name.length === 0 || typeof value !== 'string' || value.length === 0) {
+        return { status: 500, message: 'No authentication data defined on node!' };
+    }
+    if (headers[name.toLowerCase()] !== value) {
+        return { status: 403, message: 'Authentication data is wrong!' };
+    }
+    return undefined;
+}
+
 export class AutotaskMcpTrigger implements INodeType {
     description: INodeTypeDescription = {
         displayName: 'Autotask MCP Trigger',
@@ -103,6 +147,28 @@ export class AutotaskMcpTrigger implements INodeType {
                     },
                 },
             },
+            {
+                // n8n supplies these host credentials; the community-node lint rules require local declarations.
+                // eslint-disable-next-line n8n-nodes-base/node-class-description-credentials-name-unsuffixed, @n8n/community-nodes/no-credential-reuse, @n8n/community-nodes/valid-credential-references
+                name: 'httpBearerAuth',
+                required: true,
+                displayOptions: {
+                    show: {
+                        authentication: ['bearerAuth'],
+                    },
+                },
+            },
+            {
+                // n8n supplies these host credentials; the community-node lint rules require local declarations.
+                // eslint-disable-next-line @n8n/community-nodes/no-credential-reuse, @n8n/community-nodes/valid-credential-references
+                name: 'httpHeaderAuth',
+                required: true,
+                displayOptions: {
+                    show: {
+                        authentication: ['headerAuth'],
+                    },
+                },
+            },
         ],
         properties: [
             {
@@ -111,6 +177,8 @@ export class AutotaskMcpTrigger implements INodeType {
                 type: 'options',
                 options: [
                     { name: 'Autotask Credentials (Per-User)', value: 'autotaskCredentials' },
+                    { name: 'Bearer Auth', value: 'bearerAuth' },
+                    { name: 'Header Auth', value: 'headerAuth' },
                     { name: 'None', value: 'none' },
                 ],
                 default: 'none',
@@ -186,6 +254,15 @@ export class AutotaskMcpTrigger implements INodeType {
 
         // Normalise headers once — needed for auth gate which must run before tool loading.
         const normalisedHeaders = normaliseIncomingHeaders(req.headers);
+
+        // Bearer and Header Auth protect the inbound MCP endpoint independently of the
+        // Autotask credentials used by the connected tool node. Run before every transport
+        // branch, including SSE setup, POST and DELETE.
+        const authenticationError = await validateMcpAuthentication(this, authentication, normalisedHeaders);
+        if (authenticationError) {
+            res.status(authenticationError.status).json({ error: authenticationError.message });
+            return { noWebhookResponse: true };
+        }
 
         // Build httpRequestFn early — needed by the auth probe below.
         const helpers = this.helpers;
