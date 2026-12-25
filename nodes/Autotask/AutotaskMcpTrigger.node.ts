@@ -22,13 +22,13 @@
  *   AutotaskAiTools node reads the override credentials from the same ALS
  *   inside its tool's func() and routes Autotask API calls through them.
  *
- *   Important: ALS does NOT cross process boundaries. Running n8n in queue
- *   mode (EXECUTIONS_MODE=queue) means the webhook process and the worker
- *   process are different — the ALS context will be empty in the worker.
- *   We warn at activation time when this combination is detected.
+ *   Important: ALS does NOT cross process boundaries. This trigger returns no
+ *   workflowData, so MCP requests and tool calls are handled in the webhook
+ *   process rather than being executed by a queue-mode worker.
  */
 
 import type {
+    ICredentialDataDecryptedObject,
     INodeType,
     INodeTypeDescription,
     IWebhookFunctions,
@@ -68,6 +68,49 @@ async function evictOldestSseSession(): Promise<void> {
     try { await oldest.server?.close?.(); } catch { /* ignore */ }
 }
 
+export async function validateMcpAuthentication(
+    context: Pick<IWebhookFunctions, 'getCredentials'>,
+    authentication: string,
+    headers: Record<string, string>,
+): Promise<{ status: number; message: string } | undefined> {
+    if (authentication === 'none' || authentication === 'autotaskCredentials') return undefined;
+
+    const credentialName = authentication === 'bearerAuth'
+        ? 'httpBearerAuth'
+        : authentication === 'headerAuth'
+          ? 'httpHeaderAuth'
+          : undefined;
+    if (!credentialName) return { status: 500, message: 'Unsupported authentication method!' };
+
+    let credentials: ICredentialDataDecryptedObject | undefined;
+    try {
+        credentials = await context.getCredentials<ICredentialDataDecryptedObject>(credentialName);
+    } catch {
+        // Missing or unreadable credentials must fail closed.
+    }
+
+    if (authentication === 'bearerAuth') {
+        const token = credentials?.token;
+        if (typeof token !== 'string' || token.length === 0) {
+            return { status: 500, message: 'No authentication data defined on node!' };
+        }
+        if (headers.authorization !== `Bearer ${token}`) {
+            return { status: 403, message: 'Authentication data is wrong!' };
+        }
+        return undefined;
+    }
+
+    const name = credentials?.name;
+    const value = credentials?.value;
+    if (typeof name !== 'string' || name.length === 0 || typeof value !== 'string' || value.length === 0) {
+        return { status: 500, message: 'No authentication data defined on node!' };
+    }
+    if (headers[name.toLowerCase()] !== value) {
+        return { status: 403, message: 'Authentication data is wrong!' };
+    }
+    return undefined;
+}
+
 export class AutotaskMcpTrigger implements INodeType {
     description: INodeTypeDescription = {
         displayName: 'Autotask MCP Trigger',
@@ -103,6 +146,28 @@ export class AutotaskMcpTrigger implements INodeType {
                     },
                 },
             },
+            {
+                // n8n supplies these host credentials; the community-node lint rules require local declarations.
+                // eslint-disable-next-line n8n-nodes-base/node-class-description-credentials-name-unsuffixed, @n8n/community-nodes/no-credential-reuse, @n8n/community-nodes/valid-credential-references
+                name: 'httpBearerAuth',
+                required: true,
+                displayOptions: {
+                    show: {
+                        authentication: ['bearerAuth'],
+                    },
+                },
+            },
+            {
+                // n8n supplies these host credentials; the community-node lint rules require local declarations.
+                // eslint-disable-next-line @n8n/community-nodes/no-credential-reuse, @n8n/community-nodes/valid-credential-references
+                name: 'httpHeaderAuth',
+                required: true,
+                displayOptions: {
+                    show: {
+                        authentication: ['headerAuth'],
+                    },
+                },
+            },
         ],
         properties: [
             {
@@ -111,6 +176,8 @@ export class AutotaskMcpTrigger implements INodeType {
                 type: 'options',
                 options: [
                     { name: 'Autotask Credentials (Per-User)', value: 'autotaskCredentials' },
+                    { name: 'Bearer Auth', value: 'bearerAuth' },
+                    { name: 'Header Auth', value: 'headerAuth' },
                     { name: 'None', value: 'none' },
                 ],
                 default: 'none',
@@ -186,6 +253,15 @@ export class AutotaskMcpTrigger implements INodeType {
 
         // Normalise headers once — needed for auth gate which must run before tool loading.
         const normalisedHeaders = normaliseIncomingHeaders(req.headers);
+
+        // Bearer and Header Auth protect the inbound MCP endpoint independently of the
+        // Autotask credentials used by the connected tool node. Run before every transport
+        // branch, including SSE setup, POST and DELETE.
+        const authenticationError = await validateMcpAuthentication(this, authentication, normalisedHeaders);
+        if (authenticationError) {
+            res.status(authenticationError.status).json({ error: authenticationError.message });
+            return { noWebhookResponse: true };
+        }
 
         // Build httpRequestFn early — needed by the auth probe below.
         const helpers = this.helpers;
@@ -291,27 +367,24 @@ export class AutotaskMcpTrigger implements INodeType {
             return { noWebhookResponse: true };
         }
 
-        // Queue-mode check. In queue mode ALS cannot cross process boundaries so
-        // injected credentials are silently unavailable in workers.
-        // - With authentication='autotaskCredentials': reject hard (503) — the caller's
-        //   credentials would pass the auth gate but tool calls would run under the
-        //   workflow-owner credential, breaking per-caller isolation.
-        // - With injection-only (no auth gate): warn only — tools fall back to
-        //   workflow-owner creds, which is a usability issue but not a security regression.
+        // Keep per-user auth fail-closed in queue mode. ALS is process-local and
+        // must not be relied on when n8n executes work in another process.
+        // - With authentication='autotaskCredentials': reject hard (503).
+        // - With injection-only (no auth gate): warn only — the caller must use
+        //   an explicit inbound credential for a stable identity.
         if (process.env.EXECUTIONS_MODE === 'queue') {
             if (authentication === 'autotaskCredentials') {
                 res.status(503).json({
                     error: 'Per-user Autotask credential authentication is not supported in queue mode. ' +
-                        'AsyncLocalStorage cannot cross process boundaries — injected credentials would ' +
-                        'be unavailable in workers, causing tool calls to run under the workflow-owner credential. ' +
-                        'Switch n8n to regular (non-queue) mode or disable per-user authentication on this trigger.',
+                        'Use Bearer Auth or Header Auth on this trigger, or disable per-user authentication. ' +
+                        'AsyncLocalStorage is process-local and cannot be relied on across n8n execution processes.',
                 });
                 return { noWebhookResponse: true };
             }
             if (effectiveInjectCredentials) {
                 console.warn(
                     '[AutotaskMcpTrigger] "Inject Autotask Credentials" is enabled but n8n is running in queue mode. ' +
-                    'AsyncLocalStorage cannot cross process boundaries — injection will not work in workers.',
+                    'AsyncLocalStorage is process-local — injected credentials are available only in the webhook process.',
                 );
             }
         }

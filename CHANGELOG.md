@@ -4,6 +4,12 @@ All notable changes to the n8n-nodes-autotask project will be documented in this
 
 ## [Unreleased]
 
+## [2.31.0] - 2026-12-26
+
+### Changed
+
+- **Autotask MCP Trigger supports Bearer and Header Auth for queue-mode MCP access — issue #162.** Added n8n built-in `httpBearerAuth` and `httpHeaderAuth` credential options alongside the existing per-user Autotask credentials and None. The inbound webhook validates these credentials before SSE, Streamable HTTP, and session DELETE handling, while connected Autotask AI tools continue to use their configured Autotask credentials. This gives queue-mode users a workaround for the stock MCP Server Trigger's Zod v4 schema conversion issue without changing per-user credential injection. The stock-trigger issue remains tracked upstream in n8n-io/n8n#48277.
+
 ## [2.30.2] - 2026-12-23
 
 ### Fixed
