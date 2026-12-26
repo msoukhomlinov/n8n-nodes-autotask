@@ -250,9 +250,9 @@ export class AutotaskMcpTrigger implements INodeType {
         // but then ignored, and tool calls run under the workflow-owner credential.
         // That is a privilege-escalation path: an external caller with any valid Autotask
         // credential gains access to a potentially higher-privileged account.
-        const effectiveInjectCredentials = injectAutotaskCredentials || authentication === 'autotaskCredentials';
-        const strict = !isSseTransport && (authentication === 'autotaskCredentials' ||
-            (injectAutotaskCredentials && this.getNodeParameter('requireInjectedCredentials', false) === true));
+        const requireInjectedCredentials = this.getNodeParameter('requireInjectedCredentials', false) === true;
+        const strict = requireInjectedCredentials || (!isSseTransport && authentication === 'autotaskCredentials');
+        const effectiveInjectCredentials = strict || injectAutotaskCredentials || authentication === 'autotaskCredentials';
 
         // Node ID is stable per workflow node — used to scope SSE sessions so two
         // trigger instances with different paths cannot share session entries.
@@ -270,6 +270,11 @@ export class AutotaskMcpTrigger implements INodeType {
             return { noWebhookResponse: true };
         }
 
+        // An imported or downgraded workflow can retain the v2-only requirement.
+        if (isSseTransport && requireInjectedCredentials) {
+            res.status(503).json({ error: 'Require Injected Credentials needs Streamable HTTP (v2).' });
+            return { noWebhookResponse: true };
+        }
         if (isSseTransport && process.env.EXECUTIONS_MODE === 'queue' && authentication === 'autotaskCredentials') {
             res.status(503).json({
                 error: 'Per-user Autotask authentication over SSE is not supported in queue mode. Use Streamable HTTP (v2).',
