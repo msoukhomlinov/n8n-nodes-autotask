@@ -1,4 +1,5 @@
 import type { FieldMeta } from '../helpers/aiHelper';
+import { autotaskCredentialStore } from '../helpers/credential-store';
 import { getEntityMetadata, entityNameForResource } from '../constants/entities';
 import { getAiIdentityHint } from '../constants/ai-identity';
 import { AI_TOOL_DEBUG_VERBOSE, redactForVerbose, traceDescriptionBuild } from './debug-trace';
@@ -659,7 +660,9 @@ export function buildUnifiedDescriptionTemplate(
 		writeFields,
 		supportsImpersonation,
 	);
-	const cached = descriptionTemplateCache.get(cacheKey);
+	// Equal field counts can hide different caller-specific picklist labels.
+	const shareTemplate = !autotaskCredentialStore.getStore();
+	const cached = shareTemplate && descriptionTemplateCache.get(cacheKey);
 	if (cached) {
 		return cached;
 	}
@@ -738,7 +741,7 @@ export function buildUnifiedDescriptionTemplate(
 
 	const combined = sections.join(' ');
 	const output = truncateDescription(combined);
-	setDescriptionTemplateCache(cacheKey, output);
+	if (shareTemplate) setDescriptionTemplateCache(cacheKey, output);
 	traceDescriptionBuild({
 		phase: 'build-complete',
 		resource,

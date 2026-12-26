@@ -4,6 +4,18 @@ All notable changes to the n8n-nodes-autotask project will be documented in this
 
 ## [Unreleased]
 
+## [2.32.0] - 2026-12-26
+
+### Changed
+
+- **Autotask MCP Trigger v2 supports per-user authentication in queue mode (#166).** Streamable HTTP requests use the caller's credentials for discovery and execution. Removed the unused trigger credential picker and made tool discovery failures explicit. Legacy SSE keeps its queue-mode restriction.
+- **Require Injected Credentials** lets operators reject requests without Autotask headers when using Bearer or Header Auth. Existing optional injection still uses the saved account when all headers are absent.
+
+### Security
+
+- Reject unverified credentials and prevent caller-scoped tools from falling back to saved credentials if the caller context is lost or changes.
+- Restrict injected zones to `https://webservicesN.autotask.net/atservicesrest` and disable redirects during verification. Injected requests bypass username-only disk caching and node-wide field processor reuse.
+
 ## [2.31.0] - 2026-12-26
 
 ### Changed

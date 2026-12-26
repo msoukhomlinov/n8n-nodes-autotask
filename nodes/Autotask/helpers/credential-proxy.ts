@@ -1,9 +1,6 @@
 import type { IncomingHttpHeaders } from 'node:http';
 import type { ISupplyDataFunctions } from 'n8n-workflow';
-import { normaliseZone, type OverrideAutotaskCredentials } from './credential-store';
-
-// Zone URL must be HTTPS and match known Autotask domain patterns.
-const ZONE_ALLOWLIST = /^https:\/\/webservices\d+\.autotask\.(net|com|com\.au|co\.uk)\/atservicesrest$/i;
+import { isAllowedZone, normaliseZone, type OverrideAutotaskCredentials } from './credential-store';
 
 // Reject control characters (0x00-0x1F, 0x7F DEL); max 1024 chars. Unicode allowed.
 // Permits non-ASCII names (e.g. josé@example.com) and Unicode passwords while still
@@ -40,7 +37,7 @@ export function normaliseIncomingHeaders(raw: IncomingHttpHeaders): Record<strin
 
 export function parseAndValidateHeaders(headers: Record<string, string | undefined>): HeaderParseResult {
     const values = HEADER_NAMES.map(h => headers[h]);
-    const presentCount = values.filter(Boolean).length;
+    const presentCount = values.filter(value => value !== undefined).length;
 
     if (presentCount === 0) return { type: 'none' };
     if (presentCount < HEADER_NAMES.length) {
@@ -56,14 +53,14 @@ export function parseAndValidateHeaders(headers: Record<string, string | undefin
         ['x-autotask-integrationcode', integrationCode],
         ['x-autotask-zone', zoneRaw],
     ] as const) {
-        if (!SAFE_HEADER_VALUE.test(value)) {
+        if (typeof value !== 'string' || !value.trim() || !SAFE_HEADER_VALUE.test(value)) {
             return { type: 'error', message: `Invalid characters or length in ${header}` };
         }
     }
 
     const zone = normaliseZone(zoneRaw);
-    if (!ZONE_ALLOWLIST.test(zone)) {
-        return { type: 'error', message: `Invalid X-Autotask-Zone value: must be https://webservicesN.autotask.(net|com|com.au|co.uk)/atservicesrest` };
+    if (!isAllowedZone(zone)) {
+        return { type: 'error', message: `Invalid X-Autotask-Zone value: must be https://webservicesN.autotask.net/atservicesrest` };
     }
 
     return {

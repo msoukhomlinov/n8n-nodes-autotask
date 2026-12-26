@@ -1,4 +1,5 @@
 import type { FieldMeta } from '../helpers/aiHelper';
+import { autotaskCredentialStore } from '../helpers/credential-store';
 import { FilterOperators } from '../constants/filters';
 import type { RuntimeZod } from './runtime';
 import { IDENTIFIER_PAIR_OPERATIONS } from '../constants/resource-operations';
@@ -215,8 +216,8 @@ export function getRuntimeSchemaBuilders(rz: RuntimeZod) {
 		const operationMetadata = operations
 			.map((operation) => getOperationMetadata(operation))
 			.filter((metadata): metadata is NonNullable<typeof metadata> => metadata !== undefined);
-		const isReadOnlyOpsSet = writeFields.length === 0;
-		if (isReadOnlyOpsSet) {
+		const shareSchema = writeFields.length === 0 && !autotaskCredentialStore.getStore();
+		if (shareSchema) {
 			const cacheKey = getReadOnlySchemaCacheKey(resource, operations, readFields);
 			const cachedSchema = readOnlySchemaCache.get(cacheKey);
 			if (cachedSchema) {
@@ -1374,7 +1375,7 @@ export function getRuntimeSchemaBuilders(rz: RuntimeZod) {
 		// strictObject (F1 fix): publish additionalProperties:false and reject junk
 		// args with a precise zod issue instead of silently stripping them.
 		const schema = rz.strictObject(shape);
-		if (isReadOnlyOpsSet) {
+		if (shareSchema) {
 			const cacheKey = getReadOnlySchemaCacheKey(resource, operations, readFields);
 			setReadOnlySchemaCache(cacheKey, schema);
 		}

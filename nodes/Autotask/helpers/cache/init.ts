@@ -1,6 +1,7 @@
 import type { IExecuteFunctions, ILoadOptionsFunctions, IHookFunctions, ICredentialDataDecryptedObject } from 'n8n-workflow';
 import { clearAiToolDebugLogDir, setAiToolDebugLogDir } from '../../ai-tools/debug-trace';
 import { CacheService, hashCachePayload } from './service';
+import { autotaskCredentialStore } from '../credential-store';
 
 // Track the cache state to avoid unnecessary clearing
 let lastCacheState: {
@@ -54,6 +55,8 @@ export function computeMetadataRevision(
 export async function initializeCache(
 	context: IExecuteFunctions | ILoadOptionsFunctions | IHookFunctions,
 ): Promise<CacheService | undefined> {
+	// The saved-account cache is keyed by username alone, which can recur across zones.
+	if (autotaskCredentialStore.getStore()) return undefined;
 	try {
 		const credentials = await context.getCredentials('autotaskApi') as ICredentialDataDecryptedObject;
 		const credentialsId = (credentials.Username as string) || 'default';

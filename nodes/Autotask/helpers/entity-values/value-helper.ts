@@ -7,6 +7,7 @@ import { getEntityMetadata } from '../../constants/entities';
 import type { IPicklistReferenceFieldMapping } from '../../types/base/picklists';
 import { ERROR_TEMPLATES, WARNING_TEMPLATES } from '../../constants/error.constants';
 import type { CacheService } from '../cache';
+import { autotaskCredentialStore } from '../credential-store';
 import { EntityHelper, getFields } from '../entity';
 import type { IAutotaskField } from '../../types/base/entities';
 import { QUERY_LIMITS } from '../../constants/operations';
@@ -106,11 +107,15 @@ export class EntityValueHelper<T extends IAutotaskEntity> {
 	 */
 	private async entitySupportsIsActiveField(): Promise<boolean> {
 		const key = this.entityType.toLowerCase();
-		const cached = entitySupportsIsActiveCache.get(key);
+		// Entity-only keys cannot distinguish injected callers' metadata.
+		const injected = autotaskCredentialStore.getStore();
+		const cache = injected ? undefined : entitySupportsIsActiveCache;
+		const memo = injected ? undefined : entitySupportsIsActiveDegradedMemo;
+		const cached = cache?.get(key);
 		if (cached !== undefined) return cached;
 		// v2.29.1 (x3-V6): a fresh (within-TTL) degraded memo skips the
 		// re-probe — same safe-direction verdict as the uncached degraded path.
-		const memoedAt = entitySupportsIsActiveDegradedMemo.get(key);
+		const memoedAt = memo?.get(key);
 		if (memoedAt !== undefined && Date.now() - memoedAt < DEGRADED_CAPABILITY_MEMO_TTL_MS) {
 			return true;
 		}
@@ -124,13 +129,13 @@ export class EntityValueHelper<T extends IAutotaskEntity> {
 			// so the active filter is kept rather than silently dropped.
 			if (fields.length === 0) {
 				// Degraded read — memo the safe-direction verdict briefly (x3-V6).
-				entitySupportsIsActiveDegradedMemo.set(key, Date.now());
+				memo?.set(key, Date.now());
 				return true;
 			}
 			const has = fields.some((f) => f.name === 'isActive');
-			entitySupportsIsActiveCache.set(key, has);
+			cache?.set(key, has);
 			// A healthy probe supersedes any stale degraded memo.
-			entitySupportsIsActiveDegradedMemo.delete(key);
+			memo?.delete(key);
 			return has;
 		} catch (err) {
 			console.warn(
@@ -142,7 +147,7 @@ export class EntityValueHelper<T extends IAutotaskEntity> {
 			// must not permanently suppress isActive filtering for this entity type.
 			// Memo the degraded verdict briefly instead (x3-V6) so the storm stops
 			// while the memo expires and the next call re-probes.
-			entitySupportsIsActiveDegradedMemo.set(key, Date.now());
+			memo?.set(key, Date.now());
 			// Fail safe: assume the entity supports isActive so the active filter
 			// is kept (matches the empty-read direction above).
 			return true;
@@ -164,13 +169,14 @@ export class EntityValueHelper<T extends IAutotaskEntity> {
 	 */
 	private async resolveUsableNameFields(): Promise<string[] | null | undefined> {
 		const key = this.entityType.toLowerCase();
-		const cached = entityUsableNameFieldsCache.get(key);
+		const cache = autotaskCredentialStore.getStore() ? undefined : entityUsableNameFieldsCache;
+		const cached = cache?.get(key);
 		if (cached !== undefined) return cached;
 		// A mapping entry means the entity has known-good display fields.
 		const mapping = this.getEntityFieldMapping();
 		if (mapping) {
 			const mapped = mapping.nameFields;
-			entityUsableNameFieldsCache.set(key, mapped);
+			cache?.set(key, mapped);
 			return mapped;
 		}
 		try {
@@ -188,7 +194,7 @@ export class EntityValueHelper<T extends IAutotaskEntity> {
 				.filter((f) => NAME_FIELD_HINTS.has(String(f.name).toLowerCase()))
 				.map((f) => String(f.name));
 			const result = usable.length > 0 ? usable : null;
-			entityUsableNameFieldsCache.set(key, result);
+			cache?.set(key, result);
 			return result;
 		} catch (err) {
 			console.warn(
