@@ -36,6 +36,8 @@ import type {
 } from 'n8n-workflow';
 import { NodeConnectionTypes } from 'n8n-workflow';
 import {
+    autotaskCredentialStore,
+    discoveredToolCallers,
     requestHeaderStore,
     probeCredentials,
 } from './helpers/credential-store';
@@ -138,15 +140,6 @@ export class AutotaskMcpTrigger implements INodeType {
         outputs: [],
         credentials: [
             {
-                name: 'autotaskApi',
-                required: false,
-                displayOptions: {
-                    show: {
-                        authentication: ['autotaskCredentials'],
-                    },
-                },
-            },
-            {
                 // n8n supplies these host credentials; the community-node lint rules require local declarations.
                 // eslint-disable-next-line n8n-nodes-base/node-class-description-credentials-name-unsuffixed, @n8n/community-nodes/no-credential-reuse, @n8n/community-nodes/valid-credential-references
                 name: 'httpBearerAuth',
@@ -197,7 +190,19 @@ export class AutotaskMcpTrigger implements INodeType {
                 name: 'injectAutotaskCredentials',
                 type: 'boolean',
                 default: false,
-                description: 'Whether to extract Autotask credentials from incoming X-Autotask-* HTTP headers and inject them into tool calls. Requires the connected AutotaskAiTools node to have "Accept Injected Credentials" enabled. NOT supported in queue mode.',
+                description: 'Whether to use incoming X-Autotask-* headers on tools with "Accept Injected Credentials" enabled. Per-user authentication always enables injection. Use Streamable HTTP in queue mode.',
+                noDataExpression: true,
+            },
+            {
+                displayName: 'Require Injected Credentials',
+                name: 'requireInjectedCredentials',
+                type: 'boolean',
+                default: false,
+                displayOptions: {
+                    show: { '@version': [2], injectAutotaskCredentials: [true] },
+                    hide: { authentication: ['autotaskCredentials'] },
+                },
+                description: 'Whether to require verified X-Autotask-* headers on every request. All connected tools must be Autotask AI Tools with "Accept Injected Credentials" enabled.',
                 noDataExpression: true,
             },
         ],
@@ -245,7 +250,9 @@ export class AutotaskMcpTrigger implements INodeType {
         // but then ignored, and tool calls run under the workflow-owner credential.
         // That is a privilege-escalation path: an external caller with any valid Autotask
         // credential gains access to a potentially higher-privileged account.
-        const effectiveInjectCredentials = injectAutotaskCredentials || authentication === 'autotaskCredentials';
+        const requireInjectedCredentials = this.getNodeParameter('requireInjectedCredentials', false) === true;
+        const strict = requireInjectedCredentials || (!isSseTransport && authentication === 'autotaskCredentials');
+        const effectiveInjectCredentials = strict || injectAutotaskCredentials || authentication === 'autotaskCredentials';
 
         // Node ID is stable per workflow node — used to scope SSE sessions so two
         // trigger instances with different paths cannot share session entries.
@@ -263,19 +270,20 @@ export class AutotaskMcpTrigger implements INodeType {
             return { noWebhookResponse: true };
         }
 
-        // Build httpRequestFn early — needed by the auth probe below.
-        const helpers = this.helpers;
-        const httpRequestFn = async (opts: {
-            method: string;
-            url: string;
-            headers: Record<string, string>;
-        }) => {
-            return helpers.httpRequest({
-                method: opts.method as 'GET',
-                url: opts.url,
-                headers: opts.headers,
+        // An imported or downgraded workflow can retain the v2-only requirement.
+        if (isSseTransport && requireInjectedCredentials) {
+            res.status(503).json({ error: 'Require Injected Credentials needs Streamable HTTP (v2).' });
+            return { noWebhookResponse: true };
+        }
+        if (isSseTransport && process.env.EXECUTIONS_MODE === 'queue' && authentication === 'autotaskCredentials') {
+            res.status(503).json({
+                error: 'Per-user Autotask authentication over SSE is not supported in queue mode. Use Streamable HTTP (v2).',
             });
-        };
+            return { noWebhookResponse: true };
+        }
+
+        // Forward the probe's redirect and full-response options so it can verify the status.
+        const httpRequestFn: Parameters<typeof probeCredentials>[1] = (opts) => this.helpers.httpRequest(opts);
 
         // SSE POST short-circuit — route directly to existing transport without
         // loading tools or building an McpServer. The McpServer for this session was
@@ -367,84 +375,35 @@ export class AutotaskMcpTrigger implements INodeType {
             return { noWebhookResponse: true };
         }
 
-        // Keep per-user auth fail-closed in queue mode. ALS is process-local and
-        // must not be relied on when n8n executes work in another process.
-        // - With authentication='autotaskCredentials': reject hard (503).
-        // - With injection-only (no auth gate): warn only — the caller must use
-        //   an explicit inbound credential for a stable identity.
-        if (process.env.EXECUTIONS_MODE === 'queue') {
-            if (authentication === 'autotaskCredentials') {
-                res.status(503).json({
-                    error: 'Per-user Autotask credential authentication is not supported in queue mode. ' +
-                        'Use Bearer Auth or Header Auth on this trigger, or disable per-user authentication. ' +
-                        'AsyncLocalStorage is process-local and cannot be relied on across n8n execution processes.',
-                });
-                return { noWebhookResponse: true };
-            }
-            if (effectiveInjectCredentials) {
-                console.warn(
-                    '[AutotaskMcpTrigger] "Inject Autotask Credentials" is enabled but n8n is running in queue mode. ' +
-                    'AsyncLocalStorage is process-local — injected credentials are available only in the webhook process.',
-                );
-            }
+        if (isSseTransport && effectiveInjectCredentials && process.env.EXECUTIONS_MODE === 'queue') {
+            console.warn('[AutotaskMcpTrigger] SSE credential injection is process-local in queue mode.');
         }
 
-        // Enforce webhook-level authentication BEFORE loading connected tools — only
-        // for Streamable HTTP. For SSE, the auth gate would reject the GET setup
-        // when MCP clients send X-Autotask-* headers only on POST /messages tool
-        // calls (not on the SSE setup GET). The McpServer already validates
-        // credentials per tools/call via requestHeaderStore + ALS, so the
-        // webhook-level gate is only meaningful for Streamable HTTP where each
-        // POST is a complete session.
-        if (!isSseTransport && authentication === 'autotaskCredentials') {
-            const parsed = parseAndValidateHeaders(normalisedHeaders);
-            if (parsed.type === 'none') {
-                res.status(401).json({ error: 'Authentication required: X-Autotask-Username, X-Autotask-Secret, X-Autotask-IntegrationCode, and X-Autotask-Zone headers are required.' });
-                return { noWebhookResponse: true };
-            }
-            if (parsed.type === 'error') {
-                res.status(401).json({ error: `Authentication failed: ${parsed.message}` });
-                return { noWebhookResponse: true };
-            }
-            // Probe the credentials — returns true on network errors (fail-open).
-            let probeOk = true;
-            try {
-                probeOk = await probeCredentials(parsed.creds, httpRequestFn);
-            } catch {
-                probeOk = true;
-            }
-            if (!probeOk) {
-                res.status(401).json({ error: 'Authentication failed: Autotask rejected the provided credentials (401/403). Verify X-Autotask-* header values.' });
-                return { noWebhookResponse: true };
-            }
+        // SSE clients may send credentials only on POST /messages, after setup.
+        const parsed = !isSseTransport && effectiveInjectCredentials
+            ? parseAndValidateHeaders(normalisedHeaders)
+            : undefined;
+        if (parsed?.type === 'error') {
+            res.status(401).json({ error: `Authentication failed: ${parsed.message}` });
+            return { noWebhookResponse: true };
         }
-
-        // Fetch the connected AI tools. supplyData() runs on each AutotaskAiTools
-        // node and returns its DynamicStructuredTool. This happens AFTER the auth gate
-        // so unauthenticated callers do not trigger API/metadata work.
-        let tools: N8nLikeTool[] = [];
-        try {
-            const supplied = await this.getInputConnectionData(NodeConnectionTypes.AiTool, 0);
-            if (Array.isArray(supplied)) {
-                tools = supplied as N8nLikeTool[];
-            } else if (supplied && typeof supplied === 'object') {
-                tools = [supplied as N8nLikeTool];
+        if (strict && parsed?.type !== 'ok') {
+            res.status(401).json({ error: 'Authentication required: X-Autotask-Username, X-Autotask-Secret, X-Autotask-IntegrationCode, and X-Autotask-Zone headers are required.' });
+            return { noWebhookResponse: true };
+        }
+        if (parsed?.type === 'ok') {
+            const verified = await probeCredentials(parsed.creds, httpRequestFn).catch(() => false);
+            if (verified !== true) {
+                res.status(401).json({ error: 'Authentication failed: unable to verify Autotask credentials.' });
+                return { noWebhookResponse: true };
             }
-        } catch (err) {
-            console.warn(
-                '[AutotaskMcpTrigger] Failed to fetch AI tools from input connection: ' +
-                (err instanceof Error ? err.message : String(err)),
-            );
         }
 
         // If injection is enabled and the client actually sent a username header,
         // verify each connected AutotaskAiTools node has acceptInjectedCredentials
         // enabled. AutotaskAiTools nodes connect to the trigger's AiTool INPUT, making
         // them parent nodes — getParentNodes() is the correct direction, not getChildNodes().
-        if (
-            effectiveInjectCredentials &&
-            typeof normalisedHeaders['x-autotask-username'] === 'string'
-        ) {
+        if (strict || (effectiveInjectCredentials && typeof normalisedHeaders['x-autotask-username'] === 'string')) {
             try {
                 const parents = this.getParentNodes(this.getNode().name, {
                     includeNodeParameters: true,
@@ -454,20 +413,15 @@ export class AutotaskMcpTrigger implements INodeType {
                 const rejecting = autotaskAiTools.filter(
                     (c) => !(c.parameters && c.parameters['acceptInjectedCredentials'] === true),
                 );
+                const invalidParents = !parents.length || parents.length !== autotaskAiTools.length;
+                if ((strict && invalidParents) || ((strict || authentication === 'autotaskCredentials') && rejecting.length > 0)) {
+                    res.status(403).json({
+                        error: 'All connected tools must be Autotask AI Tools with "Accept Injected Credentials" enabled.',
+                    });
+                    return { noWebhookResponse: true };
+                }
                 if (rejecting.length > 0) {
                     const names = rejecting.map((n) => n.name ?? '(unnamed)').join(', ');
-                    if (authentication === 'autotaskCredentials') {
-                        // Hard reject: caller passed the auth gate with their Autotask credentials,
-                        // but these tool nodes would silently fall back to the workflow-owner credential.
-                        // That is a privilege-escalation path — fail closed.
-                        res.status(403).json({
-                            error: 'Workflow misconfiguration: the following connected AutotaskAiTools node(s) do not have ' +
-                                '"Accept Injected Credentials" enabled. When per-user authentication is active, all connected ' +
-                                'tool nodes must opt in — otherwise callers run tools under the workflow-owner credential. ' +
-                                `Enable "Accept Injected Credentials" on: ${names}`,
-                        });
-                        return { noWebhookResponse: true };
-                    }
                     // Injection-only mode (no auth gate): warn. Caller is already using the workflow-owner
                     // credential context; the fall-through is a usability issue, not a security regression.
                     console.warn(
@@ -478,7 +432,7 @@ export class AutotaskMcpTrigger implements INodeType {
                     );
                 }
             } catch {
-                if (authentication === 'autotaskCredentials') {
+                if (strict || authentication === 'autotaskCredentials') {
                     res.status(503).json({
                         error: 'Unable to verify connected tool configuration. ' +
                             'getParentNodes() failed — cannot confirm AutotaskAiTools nodes have ' +
@@ -491,12 +445,35 @@ export class AutotaskMcpTrigger implements INodeType {
             }
         }
 
+        // supplyData() performs metadata requests during discovery.
+        const discover = () => this.getInputConnectionData(NodeConnectionTypes.AiTool, 0);
+        let tools: N8nLikeTool[] = [];
+        try {
+            const supplied = parsed?.type === 'ok'
+                ? await autotaskCredentialStore.run(parsed.creds, discover)
+                : await discover();
+            if (Array.isArray(supplied)) {
+                tools = supplied as N8nLikeTool[];
+            } else if (supplied && typeof supplied === 'object') {
+                tools = [supplied as N8nLikeTool];
+            }
+        } catch {
+            res.status(503).json({ error: 'Unable to load connected tools.' });
+            return { noWebhookResponse: true };
+        }
+        if (strict && (parsed?.type !== 'ok' || !tools.length ||
+            tools.some(tool => discoveredToolCallers.get(tool) !== parsed.creds))) {
+            res.status(503).json({ error: 'Unable to verify caller-scoped tool discovery.' });
+            return { noWebhookResponse: true };
+        }
+
         let mcpServer: AutotaskMcpServer;
         try {
             mcpServer = new AutotaskMcpServer({
                 serverInfo: { name: 'autotask-mcp-trigger', version: '1.0.0' },
                 tools,
                 injectAutotaskCredentials: effectiveInjectCredentials,
+                requireInjectedCredentials: strict,
                 httpRequest: httpRequestFn,
             });
         } catch (err) {

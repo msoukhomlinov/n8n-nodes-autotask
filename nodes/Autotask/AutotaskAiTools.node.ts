@@ -46,7 +46,7 @@ import {
 	traceExecutor,
 	traceToolBuild,
 } from './ai-tools/debug-trace';
-import { autotaskCredentialStore, probeCredentialIdentity } from './helpers/credential-store';
+import { autotaskCredentialStore, discoveredToolCallers, probeCredentialIdentity } from './helpers/credential-store';
 import { buildCredentialProxy, buildCachedCredentialProxy } from './helpers/credential-proxy';
 import { initializeRateTracker } from './helpers/http/initRateTracker';
 import type { IAutotaskCredentials } from './types/base/auth';
@@ -366,7 +366,7 @@ export class AutotaskAiTools implements INodeType {
 				default: false,
 				description:
 					'When enabled, accepts per-user Autotask credentials injected by the Autotask MCP Trigger. ' +
-					'Requires the connected trigger to have "Inject Autotask Credentials" enabled. ' +
+					'Use per-user authentication or enable "Inject Autotask Credentials" on the trigger. ' +
 					'Note: changing this toggle requires saving and re-activating the workflow.',
 				noDataExpression: true,
 			},
@@ -476,16 +476,19 @@ export class AutotaskAiTools implements INodeType {
 		// entity itself is not; feeds both the description pointer line and the
 		// artifactCache key, so cache flips automatically.
 		const supportsImpersonation = isOperationImpersonationSupported(resource, effectiveOps);
-		const credentialIdentity = await resolveCredentialIdentity(this);
 		const acceptInjectedCredentials = this.getNodeParameter(
 			'acceptInjectedCredentials',
 			itemIndex,
 			false,
 		) as boolean;
-		// Resolved once here (supplyData() runs inside n8n's normal per-node
-		// execution, where the vm expression-engine bridge is guaranteed to be
-		// acquired) and closed over below — see buildCachedCredentialProxy for why.
-		const resolvedCredentials = (await this.getCredentials('autotaskApi')) as IAutotaskCredentials;
+		// v2 discovery runs inside the caller's scope. Never consult saved credentials there.
+		const caller = acceptInjectedCredentials ? autotaskCredentialStore.getStore() : undefined;
+		const resolvedCredentials: Pick<IAutotaskCredentials, 'Username' | 'Secret' | 'APIIntegrationcode' | 'zone' | 'customZoneUrl'> =
+			caller ?? (await this.getCredentials('autotaskApi') as IAutotaskCredentials);
+		const cachedCredentialContext = buildCachedCredentialProxy(this, resolvedCredentials);
+		const credentialIdentity = caller
+			? probeCredentialIdentity(caller)
+			: await resolveCredentialIdentity(cachedCredentialContext);
 		// Trace tool-construction decisions to understand what the AI can see.
 		traceToolBuild({
 			phase: 'supplyData-start',
@@ -504,11 +507,8 @@ export class AutotaskAiTools implements INodeType {
 		const allAllowedOps = [
 			...new Set([...effectiveOps, 'describeFields', 'listPicklistValues', 'describeOperation']),
 		];
-		// eslint-disable-next-line @typescript-eslint/no-this-alias
-		const supplyDataContext = this;
-		const cachedCredentialContext = buildCachedCredentialProxy(supplyDataContext, resolvedCredentials);
 		const metadata = await resolveMetadataForTool(
-			supplyDataContext,
+			cachedCredentialContext,
 			resource,
 			effectiveOps,
 			credentialIdentity,
@@ -665,29 +665,32 @@ export class AutotaskAiTools implements INodeType {
 				// Read override credentials from AsyncLocalStorage (injected by AutotaskMcpTrigger).
 				// ALS is populated only on the supplyData()->func() path (MCP Trigger).
 				// The execute() path has no ALS context — autotaskCredentialStore.getStore() returns undefined there.
-				const overrideCreds = autotaskCredentialStore.getStore();
+				const overrideCreds = acceptInjectedCredentials ? autotaskCredentialStore.getStore() : undefined;
+				// The trigger may reparse headers, so compare credentials, not object references.
+				if (caller && (
+					!overrideCreds ||
+					caller.Username !== overrideCreds.Username ||
+					caller.Secret !== overrideCreds.Secret ||
+					caller.APIIntegrationcode !== overrideCreds.APIIntegrationcode ||
+					caller.zone !== overrideCreds.zone
+				)) {
+					throw new NodeOperationError(this.getNode(), 'Autotask caller credentials missing or changed since tool discovery.');
+				}
 
 				let effectiveContext: ISupplyDataFunctions = cachedCredentialContext;
 				let effectiveMetadata = metadata;
-				let effectiveCredentialIdentity = credentialIdentity;
 
-				if (acceptInjectedCredentials && overrideCreds) {
+				// Legacy SSE discovers once and supplies each caller only at invocation.
+				if (!caller && overrideCreds) {
 					effectiveContext = buildCredentialProxy(cachedCredentialContext, overrideCreds);
 					// Use probeCredentialIdentity rather than re-implementing the hash inline — it
 					// applies the same zone normalisation as the probe cache, so identity values
 					// stay consistent across the probe path and the func() cache key.
-					effectiveCredentialIdentity = probeCredentialIdentity(overrideCreds);
+					const effectiveCredentialIdentity = probeCredentialIdentity(overrideCreds);
 					// Re-fetch metadata under the override credential — different Autotask security
 					// levels surface different readable/writable fields. Using the configured user's
 					// field set for a restricted override user would silently allow the LLM to attempt
 					// fields the override user cannot access.
-					//
-					// Verify CacheService isolation here: helpers in this code path call
-					// `context.getCredentials('autotaskApi')` and `CacheService.getInstance(credentialsId)`.
-					// Because the proxy returns the override creds for that getCredentials call, the
-					// derived `credentialsId` will be the override user's — producing a separate
-					// CacheService instance from the configured user's. No code change needed; this
-					// is what makes the proxy approach work without threading override params downstream.
 					effectiveMetadata = await resolveMetadataForTool(
 						effectiveContext,
 						resource,
@@ -701,24 +704,10 @@ export class AutotaskAiTools implements INodeType {
 				// Deferred to here (inside func) so that MCP per-user credential injection
 				// is resolved first — the tracker key must match the proxied request path.
 				try {
-					let trackerZone: string;
-					let trackerUsername: string;
-					let trackerIntegrationCode: string;
-					if (overrideCreds) {
-						// zone is already normalised in OverrideAutotaskCredentials (no 'other'/customZoneUrl)
-						trackerZone = overrideCreds.zone;
-						trackerUsername = overrideCreds.Username;
-						trackerIntegrationCode = overrideCreds.APIIntegrationcode;
-					} else {
-						// Pre-resolved in supplyData() — see resolvedCredentials above.
-						trackerZone = resolvedCredentials.zone === 'other'
-							? (resolvedCredentials.customZoneUrl ?? '')
-							: resolvedCredentials.zone;
-						trackerUsername = resolvedCredentials.Username;
-						trackerIntegrationCode = resolvedCredentials.APIIntegrationcode;
-					}
-					if (trackerZone && trackerUsername && trackerIntegrationCode) {
-						const credentialKey = `${trackerZone}|${trackerUsername}|${trackerIntegrationCode}`;
+					const { zone, Username, APIIntegrationcode } = overrideCreds ?? resolvedCredentials;
+					const trackerZone = zone === 'other' ? resolvedCredentials.customZoneUrl : zone;
+					if (trackerZone && Username && APIIntegrationcode) {
+						const credentialKey = `${trackerZone}|${Username}|${APIIntegrationcode}`;
 						await initializeRateTracker(effectiveContext as unknown as IExecuteFunctions, credentialKey);
 					}
 				} catch (error) {
@@ -767,7 +756,8 @@ export class AutotaskAiTools implements INodeType {
 		// getLazyLogWrapper() returns null if @n8n/ai-utilities is unavailable
 		// (graceful degradation — tool works without it).
 		const logWrapFn = getLazyLogWrapper();
-		const wrappedTool = logWrapFn ? logWrapFn(unifiedTool, this) : unifiedTool;
+		const wrappedTool = logWrapFn ? logWrapFn(unifiedTool, cachedCredentialContext) : unifiedTool;
+		if (caller) discoveredToolCallers.set(wrappedTool, caller);
 
 		return { response: wrappedTool };
 	}

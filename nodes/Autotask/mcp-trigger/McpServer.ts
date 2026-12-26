@@ -64,8 +64,10 @@ export interface AutotaskMcpServerOptions {
     tools: N8nLikeTool[];
     /** When true, headers carrying X-Autotask-* are extracted and injected into tool calls. */
     injectAutotaskCredentials: boolean;
+    /** Require a verified override on every call, even if optional injection is disabled. */
+    requireInjectedCredentials?: boolean;
     /** HTTP request fn used for credential probing. Wrapper around n8n's helpers.httpRequest. */
-    httpRequest: (opts: { method: string; url: string; headers: Record<string, string> }) => Promise<unknown>;
+    httpRequest: Parameters<typeof probeCredentials>[1];
 }
 
 // ---------------------------------------------------------------------------
@@ -196,12 +198,14 @@ export class AutotaskMcpServer {
     private readonly _serverInfo: AutotaskMcpServerOptions['serverInfo'];
     private readonly _tools: Map<string, McpToolDescriptor>;
     private readonly _injectAutotaskCredentials: boolean;
+    private readonly _requireInjectedCredentials: boolean;
     private readonly _httpRequest: AutotaskMcpServerOptions['httpRequest'];
     private readonly _sdk: LoadedMcpSdk;
 
     constructor(options: AutotaskMcpServerOptions) {
         this._serverInfo = options.serverInfo;
         this._injectAutotaskCredentials = options.injectAutotaskCredentials;
+        this._requireInjectedCredentials = options.requireInjectedCredentials ?? false;
         this._httpRequest = options.httpRequest;
         this._sdk = loadMcpSdk();
 
@@ -251,6 +255,7 @@ export class AutotaskMcpServer {
     private setupHandlers(server: any, ListToolsRequestSchema: any, CallToolRequestSchema: any): void {
         const tools = this._tools;
         const injectAutotaskCredentials = this._injectAutotaskCredentials;
+        const requireInjectedCredentials = this._requireInjectedCredentials;
         const httpRequest = this._httpRequest;
 
         server.setRequestHandler(ListToolsRequestSchema, async () => {
@@ -281,36 +286,27 @@ export class AutotaskMcpServer {
             const headers = requestHeaderStore.getStore() ?? {};
             let overrideCreds: Readonly<OverrideAutotaskCredentials> | undefined;
 
-            if (injectAutotaskCredentials) {
+            if (injectAutotaskCredentials || requireInjectedCredentials) {
                 const parsed = parseAndValidateHeaders(headers);
-                if (parsed.type === 'error') {
+                if (parsed.type === 'error' || (requireInjectedCredentials && parsed.type === 'none')) {
                     const err = wrapError(
                         'autotaskMcpTrigger',
                         name as string,
                         ERROR_TYPES.PERMISSION_DENIED,
-                        `Per-user credential injection is enabled but the X-Autotask-* headers are invalid: ${parsed.message}`,
+                        parsed.type === 'error' ? parsed.message : 'Per-user X-Autotask-* credentials are required.',
                         `Provide a complete and valid set of X-Autotask-* request headers (Username, Secret, IntegrationCode, Zone).`,
                     );
                     return { content: [{ type: 'text', text: JSON.stringify(err) }], isError: true };
                 }
                 if (parsed.type === 'ok') {
                     overrideCreds = parsed.creds;
-                    // Probe before injecting to fail fast on invalid creds.
-                    // probeCredentials returns true on network errors (not cached),
-                    // so transient outages do not lock users out.
-                    let probeOk = true;
-                    try {
-                        probeOk = await probeCredentials(overrideCreds, httpRequest);
-                    } catch {
-                        // Defensive: treat unexpected throw as "allow through" — same as network errors.
-                        probeOk = true;
-                    }
+                    const probeOk = await probeCredentials(overrideCreds, httpRequest).catch(() => false);
                     if (!probeOk) {
                         const err = wrapError(
                             'autotaskMcpTrigger',
                             name as string,
                             ERROR_TYPES.PERMISSION_DENIED,
-                            `Autotask rejected the injected credentials (401/403).`,
+                            `Could not verify the injected Autotask credentials.`,
                             `Verify the X-Autotask-Username, X-Autotask-Secret, and X-Autotask-IntegrationCode header values are correct for the X-Autotask-Zone you provided.`,
                         );
                         return { content: [{ type: 'text', text: JSON.stringify(err) }], isError: true };

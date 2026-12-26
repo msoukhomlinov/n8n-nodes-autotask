@@ -58,6 +58,25 @@ To use this node, you need to have API access to your Autotask instance. Follow 
 
 **Australia/New Zealand (Sydney) datacentre:** If you are on the AUS/NZ Sydney datacentre, from 11 March 2026 select the zone **Australia / New Zealand (Sydney — from 11 Mar 2026)** (API: webservices29.autotask.net). For that zone, the URLs are: User interface ww29.autotask.net; API webservices29.autotask.net; Data Warehouse reports29.autotask.net; Performance Analytics workbooks workbooks29.autotask.net.
 
+### Per-user MCP access in queue mode
+
+Use **Autotask MCP Trigger v2 (Streamable HTTP)** and its production `/webhook/` URL over HTTPS. Choose the authentication policy before enabling writes:
+
+- **Autotask Credentials (Per-User)** requires the caller's Autotask headers on every request.
+- **Bearer Auth** or **Header Auth** authenticates the client separately. Enable **Inject Autotask Credentials** and **Require Injected Credentials** to require both the client credential and the caller's Autotask headers.
+- **Optional injection** preserves the existing fallback: omitting all four headers uses the tool's saved account, including its write permissions. Use a least-privileged saved account.
+
+For per-user access, connect only **Autotask AI Tools** with **Accept Injected Credentials** enabled on each. Keep the credential selection required by the tool editor. Send these headers on every request, including initialization and `tools/list`:
+
+| Header | Value |
+| --- | --- |
+| `X-Autotask-Username` | Caller’s API username |
+| `X-Autotask-Secret` | Caller’s API secret |
+| `X-Autotask-IntegrationCode` | API integration code |
+| `X-Autotask-Zone` | REST base URL, e.g. `https://webservices29.autotask.net/atservicesrest` |
+
+Keep these headers out of proxy logs. Discovery and calls use the verified caller's permissions. If verification or discovery fails, check the zone, API access and tool settings. Test with a read-only tool first and confirm that omitting required headers denies access. Legacy SSE triggers still reject queue-mode per-user authentication.
+
 ## Features
 
 ### Autotask AI Tools

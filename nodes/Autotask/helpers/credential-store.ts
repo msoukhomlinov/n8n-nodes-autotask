@@ -20,6 +20,9 @@ export const autotaskCredentialStore: AsyncLocalStorage<Readonly<OverrideAutotas
         return store;
     })();
 
+// Verify discovery used this exact request without putting credentials on serialisable tools.
+export const discoveredToolCallers = new WeakMap<object, Readonly<OverrideAutotaskCredentials>>();
+
 // --- ALS: request headers ---
 // Separate ALS for the current HTTP request's headers. Necessary because
 // concurrent MCP requests share the same McpServer instance — a shared instance
@@ -37,6 +40,10 @@ export function normaliseZone(url: string): string {
     return url.replace(/\/+$/, '');
 }
 
+export function isAllowedZone(zone: string): boolean {
+    return /^https:\/\/webservices\d+\.autotask\.net\/atservicesrest\/*$/i.test(zone);
+}
+
 // Includes Secret so two users sharing a username but with different passwords get distinct keys.
 export function probeCredentialIdentity(creds: Readonly<OverrideAutotaskCredentials>): string {
     return hashCachePayload({
@@ -44,7 +51,7 @@ export function probeCredentialIdentity(creds: Readonly<OverrideAutotaskCredenti
         integrationCode: creds.APIIntegrationcode,
         secret: creds.Secret,
         zone: normaliseZone(creds.zone),
-    }).slice(0, 16);
+    });
 }
 
 // --- Probe cache ---
@@ -92,13 +99,22 @@ export function invalidateProbeCache(identity: string): void {
  * Probes Autotask credentials. In-flight coalesces concurrent calls for the same identity.
  * - true  = valid (2xx), cached positively for 60s
  * - false = rejected (401/403), cached negatively for 5s
- * - true  = network error — NOT cached, so next call retries
+ * - false = all other errors or unverifiable responses, retry on the next call
  */
 export async function probeCredentials(
     creds: Readonly<OverrideAutotaskCredentials>,
-    httpRequest: (opts: { method: string; url: string; headers: Record<string, string> }) => Promise<unknown>,
+    httpRequest: (opts: {
+        method: 'GET'; url: string; headers: Record<string, string>;
+        returnFullResponse: true; disableFollowRedirect: true;
+    }) => Promise<unknown>,
 ): Promise<boolean> {
-    const identity = probeCredentialIdentity(creds);
+    let identity: string;
+    try {
+        if (!isAllowedZone(creds.zone) || !creds.Username.trim() || !creds.Secret.trim() || !creds.APIIntegrationcode.trim()) return false;
+        identity = probeCredentialIdentity(creds);
+    } catch {
+        return false;
+    }
     const cached = getProbeCache(identity);
     if (cached !== undefined) return cached;
 
@@ -107,15 +123,20 @@ export async function probeCredentials(
 
     const promise = (async () => {
         try {
-            await httpRequest({
+            const response = await httpRequest({
                 method: 'GET',
+                returnFullResponse: true,
+                disableFollowRedirect: true,
                 url: `${normaliseZone(creds.zone)}/V1.0/Companies/entityInformation`,
                 headers: {
                     ApiIntegrationcode: creds.APIIntegrationcode,
                     UserName: creds.Username,
                     Secret: creds.Secret,
                 },
-            });
+            }) as { statusCode?: number } | undefined;
+            const status = response?.statusCode;
+            if (status === 401 || status === 403) setProbeCache(identity, false);
+            if (typeof status !== 'number' || !Number.isInteger(status) || status < 200 || status >= 300) return false;
             setProbeCache(identity, true);
             return true;
         } catch (err: unknown) {
@@ -124,15 +145,16 @@ export async function probeCredentials(
                 ?? 0;
             if (status === 401 || status === 403) {
                 setProbeCache(identity, false);
-                return false;
             }
-            // Network errors: do NOT cache — transient outage must not lock users out.
-            return true;
-        } finally {
-            probeInFlight.delete(identity);
+            return false;
         }
     })();
 
     probeInFlight.set(identity, promise);
-    return promise;
+    try {
+        return await promise;
+    } finally {
+        // Register before cleanup even when the HTTP adapter throws synchronously.
+        probeInFlight.delete(identity);
+    }
 }

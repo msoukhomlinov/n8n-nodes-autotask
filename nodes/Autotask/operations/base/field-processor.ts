@@ -25,6 +25,7 @@ import { ERROR_TEMPLATES, WARNING_TEMPLATES } from '../../constants/error.consta
 import { getResourceMapperFieldType } from '../../helpers/field-conversion/utils';
 import type { CacheService } from '../../helpers/cache/service';
 import { initializeCache } from '../../helpers/cache/init';
+import { autotaskCredentialStore } from '../../helpers/credential-store';
 import { sortPicklistValues } from '../../helpers/field-conversion/utils';
 import { getEntityMetadata } from '../../constants/entities';
 import { getConfiguredTimezone } from '../../helpers/date-time/utils';
@@ -85,6 +86,8 @@ export class FieldProcessor {
 		context?: IExecuteFunctions,
 		options: IProcessFieldsOptions = {},
 	): FieldProcessor {
+		// A cached processor retains its original caller's context and reference helpers.
+		if (autotaskCredentialStore.getStore()) return new FieldProcessor(entityType, context, options);
 		const nodeId = context?.getNode()?.id;
 		const key = FieldProcessor.getInstanceKey(entityType, nodeId);
 
